@@ -6,11 +6,13 @@ import uuid
 
 import dotenv
 from langchain_community.docstore.document import Document
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import HumanMessage, AIMessage, trim_messages
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.prompts import MessagesPlaceholder, ChatPromptTemplate, PromptTemplate
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
+from langchain_redis import RedisChatMessageHistory
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, VectorParams
 from langfuse import observe, propagate_attributes, get_client
@@ -19,8 +21,9 @@ from langfuse.langchain import CallbackHandler
 # Load environment variables from .env file
 dotenv.load_dotenv()
 
-# Generate unique session_id and user_id once
-session_id = f"session-{uuid.uuid4().hex[:8]}"
+# Generate unique session_id and user_id once.
+# Set SESSION_ID to continue a conversation that is still stored in Redis.
+session_id = os.getenv("SESSION_ID") or f"session-{uuid.uuid4().hex[:8]}"
 users = ["James", "George", "Mike", "Sherlock"]
 user_id = users[uuid.uuid4().int % len(users)]
 
@@ -39,8 +42,12 @@ embeddings_model = OpenAIEmbeddings(
     show_progress_bar=True
 )
 
-# Initialize conversation history
-conversation = []
+# Chat history is stored in Redis and expires after the TTL
+REDIS_URL = os.getenv("REDIS_URL")
+CHAT_HISTORY_TTL_SECONDS = 3600  # 1 hour
+
+# Maximum number of tokens (system prompt + history) sent to the context chain
+MAX_CONTEXT_TOKENS = 500
 
 # Initialize Langfuse client
 langfuse = get_client()
@@ -165,13 +172,15 @@ def smartphone_info_tool(model: str) -> str:
 # Tool Call Handling and Response Generation
 # ---------------------------
 @observe(name="generate_context")
-def generate_context(ai_message: AIMessage) -> None:
+def generate_context(ai_message: AIMessage, conversation: list) -> None:
     """
     Process tool calls from the language model and append the AI message and
-    each tool's response as ToolMessage objects to the conversation history.
+    each tool's response as ToolMessage objects to the conversation list.
 
     :param
         ai_message (AIMessage): The language model's output message containing tool_calls.
+        conversation (list): The in-memory messages of the current turn. It is updated in place
+            and is not persisted: tool calls and tool results live for the current turn only.
     """
     # construct the conversation history with the AI message containing tool calls
     conversation.append(ai_message)
@@ -242,7 +251,19 @@ def main():
     )
     goodbye_prompt.metadata = {"langfuse_prompt": goodbye_lf_prompt}
 
-    context_chain = context_prompt | llm_with_tools | generate_context
+    # Keep the context chain within a token budget: the system prompt is always kept and
+    # the oldest messages are dropped first. An approximate counter is used because the
+    # model's own counter does not support provider-prefixed names such as "openai/gpt-4o-mini".
+    trimmer = trim_messages(
+        strategy="last",
+        token_counter=count_tokens_approximately,
+        max_tokens=MAX_CONTEXT_TOKENS,
+        start_on="human",
+        end_on=("human", "tool"),
+        include_system=True,
+    )
+
+    context_chain = context_prompt | trimmer | llm_with_tools
     review_chain = review_prompt | llm
 
     goodbye_chain = goodbye_prompt | llm
@@ -251,6 +272,13 @@ def main():
     langfuse_handler = CallbackHandler()
 
     try:
+        # Chat history for this session: persisted in Redis, removed automatically after the TTL
+        redis_history = RedisChatMessageHistory(
+            session_id=session_id,
+            redis_url=REDIS_URL,
+            ttl=CHAT_HISTORY_TTL_SECONDS,
+        )
+
         print("Welcome to the Smartphone Assistant! I can help you with smartphone features and comparisons.")
         while True:
             user_input = input("User: ").strip()
@@ -294,7 +322,10 @@ def main():
                 print("\nThank you for your feedback!")
                 break
 
-            conversation.append(HumanMessage(user_input))
+            # Load the stored history and add the new user message in memory
+            conversation = list(redis_history.messages)
+            user_message = HumanMessage(user_input)
+            conversation.append(user_message)
 
             # Create a parent span for this user query to group all chain invocations
             with langfuse.start_as_current_observation(
@@ -307,14 +338,17 @@ def main():
                     session_id=session_id,
                     user_id=user_id
                 ):
-                    # Context chain invocation
-                    context_chain.invoke(
+                    # Context chain invocation: the model decides which tools to call
+                    ai_message = context_chain.invoke(
                         {"user_input": user_input, "conversation": conversation},
                         config={
                             "run_name": "context",
                             "callbacks": [langfuse_handler]
                         }
                     )
+
+                    # Run the tool calls and add their results to the in-memory conversation
+                    generate_context(ai_message, conversation)
 
                     # Final response chain invocation
                     response = review_chain.invoke(
@@ -329,7 +363,11 @@ def main():
                 span.update(output={"response": response.content})
 
             print(f"System: {response.content}")
-            conversation.append(response)
+
+            # Persist only the user message and the final response. Tool calls and
+            # tool results are intermediate steps and are not stored.
+            redis_history.add_message(user_message)
+            redis_history.add_message(response)
 
     except Exception as e:
         print(f"An unexpected error occurred in the main loop: {e}")

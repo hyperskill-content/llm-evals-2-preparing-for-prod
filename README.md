@@ -69,6 +69,12 @@ This project uses [uv](https://docs.astral.sh/uv/) for Python package management
 
 ### Running the Application
 
+The chat history is stored in Redis. Start a Redis container on port 6380 (6379 is used by Langfuse) and set `REDIS_URL=redis://localhost:6380/0` in `.env`:
+
+```bash
+docker run --restart always --name hyper-redis -d -p 6380:6379 redis redis-server --save 60 1
+```
+
 The application loads its prompts from Langfuse. Create them once per Langfuse project (existing prompts are skipped, so the script is safe to re-run):
 
 ```bash
@@ -79,6 +85,12 @@ Then start the application:
 
 ```bash
 uv run python main.py
+```
+
+Only the user messages and the final responses are stored in Redis, and they expire after one hour. Each run starts a new session; to continue a stored conversation, pass its session id:
+
+```bash
+SESSION_ID=session-1a2b3c4d uv run python main.py
 ```
 
 The prompts are named `context_system_prompt`, `review_system_prompt` and `goodbye_system_prompt`. The application uses the version labeled `production`, so a prompt can be changed or rolled back in the Langfuse UI without changing the code.
