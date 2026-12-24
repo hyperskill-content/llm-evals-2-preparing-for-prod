@@ -69,9 +69,19 @@ This project uses [uv](https://docs.astral.sh/uv/) for Python package management
 
 ### Running the Application
 
+The application loads its prompts from Langfuse. Create them once per Langfuse project (existing prompts are skipped, so the script is safe to re-run):
+
+```bash
+uv run python create_prompts.py
+```
+
+Then start the application:
+
 ```bash
 uv run python main.py
 ```
+
+The prompts are named `context_system_prompt`, `review_system_prompt` and `goodbye_system_prompt`. The application uses the version labeled `production`, so a prompt can be changed or rolled back in the Langfuse UI without changing the code.
 
 If your IDE (VS Code, PyCharm) isn't recognizing the environment or you need to use tools that aren't uv-aware, activate the virtual environment manually:
 ```bash
@@ -156,6 +166,7 @@ Here are the main directories and files in this repo:
 │   └── task_4.md
 ├── .env.sample
 ├── .gitignore
+├── create_prompts.py
 ├── main.py
 ├── pyproject.toml
 ├── README.md
