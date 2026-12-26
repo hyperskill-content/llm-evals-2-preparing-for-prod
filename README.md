@@ -93,6 +93,8 @@ Only the user messages and the final responses are stored in Redis, and they exp
 SESSION_ID=session-1a2b3c4d uv run python main.py
 ```
 
+Every user message is checked by an input guardrail (NeMo Guardrails) before any chain runs. The rules are in `config/prompts.yml` and the rail is enabled in `config/config.yml`. A blocked message gets the reply "I'm sorry, I can't respond to that.", is not stored in Redis, and still shows up in Langfuse as a `user-query` trace with level `WARNING`. The guardrail uses the same `OPENAI_*` settings as the application.
+
 The prompts are named `context_system_prompt`, `review_system_prompt` and `goodbye_system_prompt`. The application uses the version labeled `production`, so a prompt can be changed or rolled back in the Langfuse UI without changing the code.
 
 If your IDE (VS Code, PyCharm) isn't recognizing the environment or you need to use tools that aren't uv-aware, activate the virtual environment manually:
@@ -169,6 +171,9 @@ Here are the main directories and files in this repo:
 │       ├── prompt_metrics.png
 │       ├── prompt_observations.png
 │       └── prompts_playground.png
+├── config/
+│   ├── config.yml
+│   └── prompts.yml
 ├── datasets/
 │   └── smartphones.json
 ├── tasks/

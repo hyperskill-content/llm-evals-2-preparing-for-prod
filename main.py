@@ -17,6 +17,9 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, VectorParams
 from langfuse import observe, propagate_attributes, get_client
 from langfuse.langchain import CallbackHandler
+from nemoguardrails import RailsConfig
+from nemoguardrails.integrations.langchain.runnable_rails import RunnableRails
+from nemoguardrails.rails.llm.options import GenerationOptions
 
 # Load environment variables from .env file
 dotenv.load_dotenv()
@@ -48,6 +51,9 @@ CHAT_HISTORY_TTL_SECONDS = 3600  # 1 hour
 
 # Maximum number of tokens (system prompt + history) sent to the context chain
 MAX_CONTEXT_TOKENS = 500
+
+# NeMo Guardrails configuration (config.yml and prompts.yml)
+GUARDRAILS_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config")
 
 # Initialize Langfuse client
 langfuse = get_client()
@@ -271,6 +277,22 @@ def main():
     # Initialize the Langfuse handler once for the entire conversation
     langfuse_handler = CallbackHandler()
 
+    # Input guardrails: every user message is checked before any chain runs.
+    # The rails get their own LLM instance (same model and endpoint as the app) with the
+    # Langfuse handler attached, so each check is traced and its cost is recorded.
+    rails_llm = ChatOpenAI(
+        model=os.getenv("OPENAI_MODEL"),
+        base_url=os.getenv("OPENAI_BASE_URL"),
+        api_key=os.getenv("OPENAI_API_KEY"),
+        callbacks=[langfuse_handler]
+    )
+    rails_config = RailsConfig.from_path(GUARDRAILS_CONFIG_PATH)
+    input_rails = RunnableRails(rails_config, llm=rails_llm, input_key="user_input")
+    rails_options = GenerationOptions(
+        rails=["input"],
+        output_vars=["allowed", "triggered_input_rail", "bot_message"],
+    )
+
     try:
         # Chat history for this session: persisted in Redis, removed automatically after the TTL
         redis_history = RedisChatMessageHistory(
@@ -322,11 +344,6 @@ def main():
                 print("\nThank you for your feedback!")
                 break
 
-            # Load the stored history and add the new user message in memory
-            conversation = list(redis_history.messages)
-            user_message = HumanMessage(user_input)
-            conversation.append(user_message)
-
             # Create a parent span for this user query to group all chain invocations
             with langfuse.start_as_current_observation(
                 as_type="span",
@@ -338,6 +355,45 @@ def main():
                     session_id=session_id,
                     user_id=user_id
                 ):
+                    # Validate the input before loading history or invoking any chain
+                    with langfuse.start_as_current_observation(
+                        as_type="guardrail",
+                        name="input-rail",
+                        input=user_input
+                    ) as rail_span:
+                        validation_result = input_rails.rails.generate(
+                            messages=[{"role": "user", "content": user_input}],
+                            options=rails_options,
+                        )
+
+                        validation_context = validation_result.output_data or {}
+                        rail_triggered = validation_context.get("allowed") is False or bool(
+                            validation_context.get("triggered_input_rail")
+                        )
+                        rail_span.update(
+                            output={
+                                "allowed": not rail_triggered,
+                                "triggered_rail": validation_context.get("triggered_input_rail"),
+                            }
+                        )
+
+                    if rail_triggered:
+                        # Rail triggered: skip the chains and do not store the exchange in Redis.
+                        # The blocked request stays visible in Langfuse for monitoring.
+                        blocked_message = validation_result.response[0]["content"]
+                        span.update(
+                            output={"response": blocked_message},
+                            level="WARNING",
+                            status_message="Blocked by input rail",
+                        )
+                        print(f"System: {blocked_message}")
+                        continue
+
+                    # Load the stored history and add the new user message in memory
+                    conversation = list(redis_history.messages)
+                    user_message = HumanMessage(user_input)
+                    conversation.append(user_message)
+
                     # Context chain invocation: the model decides which tools to call
                     ai_message = context_chain.invoke(
                         {"user_input": user_input, "conversation": conversation},
