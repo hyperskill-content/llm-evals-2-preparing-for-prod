@@ -69,9 +69,33 @@ This project uses [uv](https://docs.astral.sh/uv/) for Python package management
 
 ### Running the Application
 
+The chat history is stored in Redis. Start a Redis container on port 6380 (6379 is used by Langfuse) and set `REDIS_URL=redis://localhost:6380/0` in `.env`:
+
+```bash
+docker run --restart always --name hyper-redis -d -p 6380:6379 redis redis-server --save 60 1
+```
+
+The application loads its prompts from Langfuse. Create them once per Langfuse project (existing prompts are skipped, so the script is safe to re-run):
+
+```bash
+uv run python create_prompts.py
+```
+
+Then start the application:
+
 ```bash
 uv run python main.py
 ```
+
+Only the user messages and the final responses are stored in Redis, and they expire after one hour. Each run starts a new session; to continue a stored conversation, pass its session id:
+
+```bash
+SESSION_ID=session-1a2b3c4d uv run python main.py
+```
+
+Every user message is checked by an input guardrail (NeMo Guardrails) before any chain runs. The rules are in `config/prompts.yml` and the rail is enabled in `config/config.yml`. A blocked message gets the reply "I'm sorry, I can't respond to that.", is not stored in Redis, and still shows up in Langfuse as a `user-query` trace with level `WARNING`. The guardrail uses the same `OPENAI_*` settings as the application.
+
+The prompts are named `context_system_prompt`, `review_system_prompt` and `goodbye_system_prompt`. The application uses the version labeled `production`, so a prompt can be changed or rolled back in the Langfuse UI without changing the code.
 
 If your IDE (VS Code, PyCharm) isn't recognizing the environment or you need to use tools that aren't uv-aware, activate the virtual environment manually:
 ```bash
@@ -147,6 +171,9 @@ Here are the main directories and files in this repo:
 │       ├── prompt_metrics.png
 │       ├── prompt_observations.png
 │       └── prompts_playground.png
+├── config/
+│   ├── config.yml
+│   └── prompts.yml
 ├── datasets/
 │   └── smartphones.json
 ├── tasks/
@@ -156,6 +183,7 @@ Here are the main directories and files in this repo:
 │   └── task_4.md
 ├── .env.sample
 ├── .gitignore
+├── create_prompts.py
 ├── main.py
 ├── pyproject.toml
 ├── README.md
