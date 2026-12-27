@@ -1,5 +1,6 @@
 # Start from the last coding stage of the previous LLM evals project
 import json
+import logging
 import os
 import sys
 import uuid
@@ -30,11 +31,16 @@ session_id = os.getenv("SESSION_ID") or f"session-{uuid.uuid4().hex[:8]}"
 users = ["James", "George", "Mike", "Sherlock"]
 user_id = users[uuid.uuid4().int % len(users)]
 
-# Initialize the LLM with OpenAI API credentials (substitute for other models)
+# All model calls go through the LiteLLM proxy: OPENAI_BASE_URL is the proxy address,
+# OPENAI_API_KEY is a virtual key issued by the proxy and the model names are the
+# aliases defined in litellm/config.yaml. The real provider key lives only in the proxy.
+# "user" tells the proxy which end user a request belongs to, so that spend can be
+# tracked and limited per user.
 llm = ChatOpenAI(
     model=os.getenv("OPENAI_MODEL"),
     base_url=os.getenv("OPENAI_BASE_URL"),
-    api_key=os.getenv("OPENAI_API_KEY")
+    api_key=os.getenv("OPENAI_API_KEY"),
+    model_kwargs={"user": user_id}
 )
 
 # Initialize the embeddings model with OpenAI API credentials
@@ -42,6 +48,7 @@ embeddings_model = OpenAIEmbeddings(
     model=os.getenv("OPENAI_EMBEDDINGS_MODEL"),
     base_url=os.getenv("OPENAI_BASE_URL"),
     api_key=os.getenv("OPENAI_API_KEY"),
+    model_kwargs={"user": user_id},
     show_progress_bar=True
 )
 
@@ -57,6 +64,10 @@ GUARDRAILS_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__))
 
 # Initialize Langfuse client
 langfuse = get_client()
+
+# NeMo Guardrails logs a full traceback before re-raising a failed LLM call. The error is
+# handled in the main loop, so only keep its critical messages.
+logging.getLogger("nemoguardrails").setLevel(logging.CRITICAL)
 
 
 # ---------------------------
@@ -217,6 +228,33 @@ def generate_context(ai_message: AIMessage, conversation: list) -> None:
 
 
 # ---------------------------
+# Budget and Rate Limit Errors from the LiteLLM Proxy
+# ---------------------------
+def usage_limit_message(error: Exception) -> str | None:
+    """
+    Translate a budget or rate limit rejection from the LiteLLM proxy into a message for the user.
+
+    The original error may be wrapped by LangChain or NeMo Guardrails, so the whole
+    exception chain is inspected.
+
+    :param
+        error (Exception): The exception raised while calling a model.
+
+    :returns
+        A user-facing message, or None if the error is not a budget or rate limit rejection.
+    """
+    current = error
+    while current is not None:
+        text = str(current)
+        if "budget_exceeded" in text or "Budget has been exceeded" in text:
+            return "You have reached the usage limit for now. Please try again later."
+        if getattr(current, "status_code", None) == 429 or "Rate limit exceeded" in text:
+            return "Too many requests right now. Please wait a minute and try again."
+        current = current.__cause__ or current.__context__
+    return None
+
+
+# ---------------------------
 # Main Conversation Loop
 # ---------------------------
 def main():
@@ -284,6 +322,7 @@ def main():
         model=os.getenv("OPENAI_MODEL"),
         base_url=os.getenv("OPENAI_BASE_URL"),
         api_key=os.getenv("OPENAI_API_KEY"),
+        model_kwargs={"user": user_id},
         callbacks=[langfuse_handler]
     )
     rails_config = RailsConfig.from_path(GUARDRAILS_CONFIG_PATH)
@@ -344,89 +383,102 @@ def main():
                 print("\nThank you for your feedback!")
                 break
 
-            # Create a parent span for this user query to group all chain invocations
-            with langfuse.start_as_current_observation(
-                as_type="span",
-                name="user-query",
-                input={"user_input": user_input}
-            ) as span:
-                # Propagate trace attributes to all child observations
-                with propagate_attributes(
-                    session_id=session_id,
-                    user_id=user_id
-                ):
-                    # Validate the input before loading history or invoking any chain
-                    with langfuse.start_as_current_observation(
-                        as_type="guardrail",
-                        name="input-rail",
-                        input=user_input
-                    ) as rail_span:
-                        validation_result = input_rails.rails.generate(
-                            messages=[{"role": "user", "content": user_input}],
-                            options=rails_options,
-                        )
+            try:
+                # Create a parent span for this user query to group all chain invocations
+                with langfuse.start_as_current_observation(
+                    as_type="span",
+                    name="user-query",
+                    input={"user_input": user_input}
+                ) as span:
+                    # Propagate trace attributes to all child observations
+                    with propagate_attributes(
+                        session_id=session_id,
+                        user_id=user_id
+                    ):
+                        # Validate the input before loading history or invoking any chain
+                        with langfuse.start_as_current_observation(
+                            as_type="guardrail",
+                            name="input-rail",
+                            input=user_input
+                        ) as rail_span:
+                            validation_result = input_rails.rails.generate(
+                                messages=[{"role": "user", "content": user_input}],
+                                options=rails_options,
+                            )
 
-                        validation_context = validation_result.output_data or {}
-                        rail_triggered = validation_context.get("allowed") is False or bool(
-                            validation_context.get("triggered_input_rail")
-                        )
-                        rail_span.update(
-                            output={
-                                "allowed": not rail_triggered,
-                                "triggered_rail": validation_context.get("triggered_input_rail"),
+                            validation_context = validation_result.output_data or {}
+                            rail_triggered = validation_context.get("allowed") is False or bool(
+                                validation_context.get("triggered_input_rail")
+                            )
+                            rail_span.update(
+                                output={
+                                    "allowed": not rail_triggered,
+                                    "triggered_rail": validation_context.get("triggered_input_rail"),
+                                }
+                            )
+
+                        if rail_triggered:
+                            # Rail triggered: skip the chains and do not store the exchange in Redis.
+                            # The blocked request stays visible in Langfuse for monitoring.
+                            blocked_message = validation_result.response[0]["content"]
+                            span.update(
+                                output={"response": blocked_message},
+                                level="WARNING",
+                                status_message="Blocked by input rail",
+                            )
+                            print(f"System: {blocked_message}")
+                            continue
+
+                        # Load the stored history and add the new user message in memory
+                        conversation = list(redis_history.messages)
+                        user_message = HumanMessage(user_input)
+                        conversation.append(user_message)
+
+                        # Context chain invocation: the model decides which tools to call
+                        ai_message = context_chain.invoke(
+                            {"user_input": user_input, "conversation": conversation},
+                            config={
+                                "run_name": "context",
+                                "callbacks": [langfuse_handler]
                             }
                         )
 
-                    if rail_triggered:
-                        # Rail triggered: skip the chains and do not store the exchange in Redis.
-                        # The blocked request stays visible in Langfuse for monitoring.
-                        blocked_message = validation_result.response[0]["content"]
-                        span.update(
-                            output={"response": blocked_message},
-                            level="WARNING",
-                            status_message="Blocked by input rail",
+                        # Run the tool calls and add their results to the in-memory conversation
+                        generate_context(ai_message, conversation)
+
+                        # Final response chain invocation
+                        response = review_chain.invoke(
+                            {"user_id": user_id, "user_input": user_input, "conversation": conversation},
+                            config={
+                                "run_name": "final-response",
+                                "callbacks": [langfuse_handler]
+                            }
                         )
-                        print(f"System: {blocked_message}")
-                        continue
 
-                    # Load the stored history and add the new user message in memory
-                    conversation = list(redis_history.messages)
-                    user_message = HumanMessage(user_input)
-                    conversation.append(user_message)
+                    # Set the output on the parent span
+                    span.update(output={"response": response.content})
 
-                    # Context chain invocation: the model decides which tools to call
-                    ai_message = context_chain.invoke(
-                        {"user_input": user_input, "conversation": conversation},
-                        config={
-                            "run_name": "context",
-                            "callbacks": [langfuse_handler]
-                        }
-                    )
+                print(f"System: {response.content}")
 
-                    # Run the tool calls and add their results to the in-memory conversation
-                    generate_context(ai_message, conversation)
-
-                    # Final response chain invocation
-                    response = review_chain.invoke(
-                        {"user_id": user_id, "user_input": user_input, "conversation": conversation},
-                        config={
-                            "run_name": "final-response",
-                            "callbacks": [langfuse_handler]
-                        }
-                    )
-
-                # Set the output on the parent span
-                span.update(output={"response": response.content})
-
-            print(f"System: {response.content}")
-
-            # Persist only the user message and the final response. Tool calls and
-            # tool results are intermediate steps and are not stored.
-            redis_history.add_message(user_message)
-            redis_history.add_message(response)
+                # Persist only the user message and the final response. Tool calls and
+                # tool results are intermediate steps and are not stored.
+                redis_history.add_message(user_message)
+                redis_history.add_message(response)
+            except Exception as e:
+                # The proxy rejected the call because of a budget or rate limit:
+                # tell the user and keep the session alive instead of crashing
+                limit_message = usage_limit_message(e)
+                if limit_message is None:
+                    raise
+                print(f"System: {limit_message}")
+                continue
 
     except Exception as e:
-        print(f"An unexpected error occurred in the main loop: {e}")
+        limit_message = usage_limit_message(e)
+        if limit_message:
+            print(f"System: {limit_message}")
+        else:
+            print(f"An unexpected error occurred in the main loop: {e}")
         sys.exit(1)
 
 

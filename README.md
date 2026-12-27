@@ -69,6 +69,27 @@ This project uses [uv](https://docs.astral.sh/uv/) for Python package management
 
 ### Running the Application
 
+All model calls go through a [LiteLLM](https://docs.litellm.ai/) proxy, which holds the provider key and enforces budgets and rate limits. Start it once:
+
+```bash
+cd litellm
+cp .env.sample .env   # fill in the master key, salt key, database password and provider key
+docker compose up -d
+```
+
+The proxy listens on `http://localhost:4000` (this machine only) and its admin UI is at `http://localhost:4000/ui` (user `admin`, password: the master key). The image is pinned to a release in `litellm/docker-compose.yml`; check LiteLLM's release notes and security advisories before changing the tag. The models and their rate limits are defined in `litellm/config.yaml`.
+
+Create a virtual key for the application with the master key, then put it in the project's `.env` as `OPENAI_API_KEY`, with `OPENAI_BASE_URL=http://localhost:4000`:
+
+```bash
+curl 'http://localhost:4000/key/generate' \
+  --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  --header 'Content-Type: application/json' \
+  --data-raw '{"key_alias": "smartphone-assistant", "models": ["gpt-4o-mini", "text-embedding-ada-002"], "max_budget": 0.5, "budget_duration": "1d", "rpm_limit": 60, "tpm_limit": 100000}'
+```
+
+The application sends the current user as `user` with every call, so the proxy tracks spend per end user. When the proxy rejects a call because a budget or rate limit is exceeded, the application tells the user and keeps the session running.
+
 The chat history is stored in Redis. Start a Redis container on port 6380 (6379 is used by Langfuse) and set `REDIS_URL=redis://localhost:6380/0` in `.env`:
 
 ```bash
@@ -176,6 +197,10 @@ Here are the main directories and files in this repo:
 │   └── prompts.yml
 ├── datasets/
 │   └── smartphones.json
+├── litellm/
+│   ├── .env.sample
+│   ├── config.yaml
+│   └── docker-compose.yml
 ├── tasks/
 │   ├── task_1.md
 │   ├── task_2.md
