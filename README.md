@@ -69,9 +69,54 @@ This project uses [uv](https://docs.astral.sh/uv/) for Python package management
 
 ### Running the Application
 
+All model calls go through a [LiteLLM](https://docs.litellm.ai/) proxy, which holds the provider key and enforces budgets and rate limits. Start it once:
+
+```bash
+cd litellm
+cp .env.sample .env   # fill in the master key, salt key, database password and provider key
+docker compose up -d
+```
+
+The proxy listens on `http://localhost:4000` (this machine only) and its admin UI is at `http://localhost:4000/ui` (user `admin`, password: the master key). The image is pinned to a release in `litellm/docker-compose.yml`; check LiteLLM's release notes and security advisories before changing the tag. The models and their rate limits are defined in `litellm/config.yaml`.
+
+Create a virtual key for the application with the master key, then put it in the project's `.env` as `OPENAI_API_KEY`, with `OPENAI_BASE_URL=http://localhost:4000`:
+
+```bash
+curl 'http://localhost:4000/key/generate' \
+  --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  --header 'Content-Type: application/json' \
+  --data-raw '{"key_alias": "smartphone-assistant", "models": ["gpt-4o-mini", "text-embedding-ada-002"], "max_budget": 0.5, "budget_duration": "1d", "rpm_limit": 60, "tpm_limit": 100000}'
+```
+
+The application sends the current user as `user` with every call, so the proxy tracks spend per end user. When the proxy rejects a call because a budget or rate limit is exceeded, the application tells the user and keeps the session running.
+
+The chat history is stored in Redis. Start a Redis container on port 6380 (6379 is used by Langfuse) and set `REDIS_URL=redis://localhost:6380/0` in `.env`:
+
+```bash
+docker run --restart always --name hyper-redis -d -p 6380:6379 redis redis-server --save 60 1
+```
+
+The application loads its prompts from Langfuse. Create them once per Langfuse project (existing prompts are skipped, so the script is safe to re-run):
+
+```bash
+uv run python create_prompts.py
+```
+
+Then start the application:
+
 ```bash
 uv run python main.py
 ```
+
+Only the user messages and the final responses are stored in Redis, and they expire after one hour. Each run starts a new session; to continue a stored conversation, pass its session id:
+
+```bash
+SESSION_ID=session-1a2b3c4d uv run python main.py
+```
+
+Every user message is checked by an input guardrail (NeMo Guardrails) before any chain runs. The rules are in `config/prompts.yml` and the rail is enabled in `config/config.yml`. A blocked message gets the reply "I'm sorry, I can't respond to that.", is not stored in Redis, and still shows up in Langfuse as a `user-query` trace with level `WARNING`. The guardrail uses the same `OPENAI_*` settings as the application.
+
+The prompts are named `context_system_prompt`, `review_system_prompt` and `goodbye_system_prompt`. The application uses the version labeled `production`, so a prompt can be changed or rolled back in the Langfuse UI without changing the code.
 
 If your IDE (VS Code, PyCharm) isn't recognizing the environment or you need to use tools that aren't uv-aware, activate the virtual environment manually:
 ```bash
@@ -147,8 +192,15 @@ Here are the main directories and files in this repo:
 │       ├── prompt_metrics.png
 │       ├── prompt_observations.png
 │       └── prompts_playground.png
+├── config/
+│   ├── config.yml
+│   └── prompts.yml
 ├── datasets/
 │   └── smartphones.json
+├── litellm/
+│   ├── .env.sample
+│   ├── config.yaml
+│   └── docker-compose.yml
 ├── tasks/
 │   ├── task_1.md
 │   ├── task_2.md
@@ -156,6 +208,7 @@ Here are the main directories and files in this repo:
 │   └── task_4.md
 ├── .env.sample
 ├── .gitignore
+├── create_prompts.py
 ├── main.py
 ├── pyproject.toml
 ├── README.md

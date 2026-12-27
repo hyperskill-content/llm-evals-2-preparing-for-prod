@@ -1,0 +1,64 @@
+# LiteLLM proxy for the smartphone assistant, plus the Postgres database it uses
+# to store virtual keys, budgets and spend logs.
+#
+#   cp .env.sample .env   # then fill in the values
+#   docker compose up -d
+#
+# Based on the compose file that ships with LiteLLM (litellm/deploy/compose), with
+# three changes: the image is pinned to a release, the proxy listens on this
+# machine only, and the bundled Prometheus service is left out.
+services:
+  litellm:
+    # Pinned on purpose: never use `latest`. Check the release notes and the
+    # security advisories of BerriAI/litellm before changing this tag.
+    image: ghcr.io/berriai/litellm:v1.114.2
+    ports:
+      # 127.0.0.1 keeps the proxy off the local network
+      - "127.0.0.1:4000:4000"
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set it in litellm/.env}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set it in litellm/.env}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?set it in litellm/.env}
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:?set it in litellm/.env}@db:5432/litellm
+      LITELLM_MIGRATION_DIR: /tmp/litellm-migrations
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+      - /app/.cache:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  db:
+    # Not published to the host: only the proxy talks to it (5432 is used by Langfuse)
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in litellm/.env}
+    volumes:
+      - litellm_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d litellm -U litellm"]
+      interval: 1s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  litellm_postgres_data:
